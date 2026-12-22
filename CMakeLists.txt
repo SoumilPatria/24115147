@@ -15,3 +15,14 @@ add_library(region_alloc STATIC
 )
 
 target_include_directories(region_alloc PRIVATE "${RA_INCLUDE_DIR}")
+
+option(RA_BUILD_TESTS "Build standalone RA_CAP_* feature unit tests" OFF)
+if(RA_BUILD_TESTS)
+  enable_testing()
+  add_executable(test_features tests/test_features.c)
+  target_include_directories(test_features PRIVATE "${RA_INCLUDE_DIR}")
+  target_link_libraries(test_features PRIVATE region_alloc)
+  # Keep assert() checks active even when configured with -DCMAKE_BUILD_TYPE=Release.
+  target_compile_options(test_features PRIVATE -UNDEBUG -Wall -Wextra -Werror -Wpedantic)
+  add_test(NAME test_features COMMAND test_features)
+endif()
