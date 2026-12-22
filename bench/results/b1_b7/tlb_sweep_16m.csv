@@ -1,0 +1,4 @@
+allocator,case,reps,ops_per_rep,ns_per_op_median,ns_per_op_min,ns_per_op_max,lat_samples,lat_mean_ns,lat_p50_ns,lat_p90_ns,lat_p99_ns,lat_p999_ns,lat_max_ns,cycles_per_op,instr_per_op,l1d_miss_per_op,llc_miss_per_op,dtlb_miss_per_op,faults_per_rep,mallocs_per_rep,syscalls_per_rep
+arenix_24115147,b6_tlb_4k_ra,5,2000000,11.2401,10.8124,11.7693,0,0.00,0.00,0.00,0.00,0.00,0.00,,,,,,0.0,,
+arenix_24115147,b6_tlb_thp_ra,5,2000000,9.5221,9.4686,9.7004,0,0.00,0.00,0.00,0.00,0.00,0.00,,,,,,0.0,,
+arenix_24115147,b6_tlb_malloc,5,2000000,10.8522,10.7134,11.2811,0,0.00,0.00,0.00,0.00,0.00,0.00,,,,,,0.0,,

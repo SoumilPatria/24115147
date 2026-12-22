@@ -1,0 +1,8 @@
+allocator,case,reps,ops_per_rep,ns_per_op_median,ns_per_op_min,ns_per_op_max,lat_samples,lat_mean_ns,lat_p50_ns,lat_p90_ns,lat_p99_ns,lat_p999_ns,lat_max_ns,cycles_per_op,instr_per_op,l1d_miss_per_op,llc_miss_per_op,dtlb_miss_per_op,faults_per_rep,mallocs_per_rep,syscalls_per_rep
+arenix_24115147,b1_bump_malloc,10,500000,13.5121,13.2504,28.8856,0,0.00,0.00,0.00,0.00,0.00,0.00,,,,,,623.6,,
+arenix_24115147,b2_mixed_malloc,10,200000,25.8048,24.3265,28.1061,0,0.00,0.00,0.00,0.00,0.00,0.00,,,,,,0.0,,
+arenix_24115147,b3_frame_malloc,10,64000,3.0422,2.8978,3.3996,0,0.00,0.00,0.00,0.00,0.00,0.00,,,,,,0.0,,
+arenix_24115147,b4_touch_malloc,10,2048,29.5774,29.1230,35.6836,0,0.00,0.00,0.00,0.00,0.00,0.00,,,,,,0.0,,
+arenix_24115147,b5_lat_malloc,10,0,0.0000,0.0000,0.0000,327680,6.69,5.36,6.13,41.74,229.78,11817.51,,,,,,0.0,,
+arenix_24115147,b6_tlb_malloc,10,2000000,20.0462,17.1699,20.7932,0,0.00,0.00,0.00,0.00,0.00,0.00,,,,,,0.0,,
+arenix_24115147,b7_growth_malloc,10,110800,23.5698,23.2137,26.1191,0,0.00,0.00,0.00,0.00,0.00,0.00,,,,,,0.0,,
