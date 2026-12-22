@@ -12,29 +12,34 @@ typedef struct ra_chunk {
     unsigned char*   data;       /* starts at raw + page_size (page-aligned) */
     size_t           mmap_len;   /* exact length passed to mmap/munmap */
     size_t           cap;        /* usable bytes in data */
-    size_t           used;       /* bytes consumed in data */
+    size_t           used;       /* bytes consumed in data (synced off hot path) */
     struct ra_chunk* next;
     bool             prefaulted;
     bool             mlocked;
 } ra_chunk_t;
 
 struct ra_region {
-    ra_chunk_t* head;
-    ra_chunk_t* cur;
-    ra_chunk_t* spares;
-    size_t      region_mmap_len;
-    size_t      page_size;
-    size_t      init_cap;
-    size_t      next_chunk_cap;
-    uint64_t    max_cap;         /* 0 = unbounded */
-    uint64_t    bytes_requested;
-    uint64_t    bytes_used;
-    uint64_t    bytes_reserved;
-    uint64_t    peak_bytes_used;
-    uint64_t    slow_path_count;
-    uint64_t    chunk_count;
-    uint32_t    cfg_flags;
-    bool        region_mlocked;
+    /* Cache line 0 (bytes 0x00..0x1F): hot bump state */
+    unsigned char* cur_ptr;          /* next free byte in active chunk */
+    unsigned char* cur_end;          /* exclusive limit (min of chunk end and cap limit) */
+    uint64_t       bytes_requested;  /* exact sum of live requested sizes */
+    uint64_t       cur_base;         /* bytes_used at start of active chunk */
+
+    /* Cold metadata and accounting */
+    ra_chunk_t*    head;
+    ra_chunk_t*    cur;
+    ra_chunk_t*    spares;
+    size_t         region_mmap_len;
+    size_t         page_size;
+    size_t         init_cap;
+    size_t         next_chunk_cap;
+    uint64_t       max_cap;          /* 0 = unbounded */
+    uint64_t       bytes_reserved;
+    uint64_t       peak_bytes_used;
+    uint64_t       slow_path_count;
+    uint64_t       chunk_count;
+    uint32_t       cfg_flags;
+    bool           region_mlocked;
 };
 
 typedef struct ra_marker_payload {
@@ -48,6 +53,8 @@ _Static_assert(sizeof(ra_chunk_t) <= 4096u, "ra_chunk_t must fit in one page");
 _Static_assert(sizeof(struct ra_region) <= 4096u, "ra_region must fit in one page");
 _Static_assert(sizeof(ra_marker_payload_t) <= sizeof(ra_marker_t),
                "ra_marker_payload_t must fit in ra_marker_t");
+_Static_assert(offsetof(struct ra_region, cur_base) + sizeof(uint64_t) <= 64u,
+               "hot bump fields must fit in first cache line");
 
 /* Valid, 4096-byte-aligned pointer for size == 0 requests (never dereferenced). */
 static _Alignas(RA_MAX_ALIGN) unsigned char ra_zero_sentinel[1];
@@ -69,6 +76,21 @@ static bool ra_round_up_checked(size_t n, size_t align, size_t* out) {
     }
     *out = (n + (align - 1u)) & ~(align - 1u);
     return true;
+}
+
+static void ra_sync_cur_end(ra_region_t* r) {
+    ra_chunk_t* c = r->cur;
+    size_t cap = c->cap;
+    uint64_t limit = (r->max_cap != 0u) ? r->max_cap : UINT64_MAX;
+    if (r->cur_base >= limit) {
+        cap = 0u;
+    } else {
+        uint64_t avail = limit - r->cur_base;
+        if (avail < (uint64_t)cap) {
+            cap = (size_t)avail;
+        }
+    }
+    r->cur_end = c->data + cap;
 }
 
 static ra_chunk_t* ra_chunk_map(size_t usable_cap, size_t page_size) {
@@ -184,17 +206,19 @@ static __attribute__((noinline)) void* ra_alloc_slow(ra_region_t* r,
                                                      size_t align) {
     (void)align; /* chunk data starts page-aligned (>= RA_MAX_ALIGN) */
     ra_chunk_t* old = r->cur;
-    size_t tail = old->cap - old->used;
+    size_t old_chunk_used = (size_t)(r->cur_ptr - old->data);
+    size_t tail = old->cap - old_chunk_used;
+    uint64_t old_used = r->cur_base + (uint64_t)old_chunk_used;
 
-    if (r->bytes_used > UINT64_MAX - (uint64_t)tail ||
-        (uint64_t)size > UINT64_MAX - r->bytes_used - (uint64_t)tail) {
+    if (old_used > UINT64_MAX - (uint64_t)tail ||
+        (uint64_t)size > UINT64_MAX - old_used - (uint64_t)tail) {
         return NULL;
     }
     if (r->max_cap != 0u) {
-        if (r->bytes_used > r->max_cap) {
+        if (old_used > r->max_cap) {
             return NULL;
         }
-        uint64_t budget = r->max_cap - r->bytes_used;
+        uint64_t budget = r->max_cap - old_used;
         if ((uint64_t)tail > budget || (uint64_t)size > budget - (uint64_t)tail) {
             return NULL;
         }
@@ -205,7 +229,7 @@ static __attribute__((noinline)) void* ra_alloc_slow(ra_region_t* r,
         const size_t max_growth_cap = 4u * 1024u * 1024u;
         size_t new_cap = r->next_chunk_cap;
         if (r->max_cap != 0u) {
-            uint64_t avail = r->max_cap - r->bytes_used - (uint64_t)tail;
+            uint64_t avail = r->max_cap - old_used - (uint64_t)tail;
             if ((uint64_t)new_cap > avail) {
                 new_cap = (size_t)avail;
             }
@@ -234,10 +258,15 @@ static __attribute__((noinline)) void* ra_alloc_slow(ra_region_t* r,
     r->cur = ch;
     ch->used = size;
 
+    uint64_t new_base = old_used + (uint64_t)tail;
+    uint64_t new_used = new_base + (uint64_t)size;
+    r->cur_base = new_base;
+    r->cur_ptr = ch->data + size;
+    ra_sync_cur_end(r);
+
     r->bytes_requested += (uint64_t)size;
-    r->bytes_used += (uint64_t)tail + (uint64_t)size;
-    if (r->bytes_used > r->peak_bytes_used) {
-        r->peak_bytes_used = r->bytes_used;
+    if (new_used > r->peak_bytes_used) {
+        r->peak_bytes_used = new_used;
     }
     r->slow_path_count += 1u;
     return ch->data;
@@ -291,6 +320,9 @@ ra_region_t* ra_create(const ra_config_t* cfg) {
     }
 
     ra_region_t* r = (ra_region_t*)r_raw;
+    r->cur_ptr = ch->data;
+    r->bytes_requested = 0u;
+    r->cur_base = 0u;
     r->head = ch;
     r->cur = ch;
     r->spares = NULL;
@@ -299,14 +331,13 @@ ra_region_t* ra_create(const ra_config_t* cfg) {
     r->init_cap = ch->cap;
     r->next_chunk_cap = ch->cap;
     r->max_cap = max_cap;
-    r->bytes_requested = 0u;
-    r->bytes_used = 0u;
     r->bytes_reserved = (uint64_t)region_mmap_len + (uint64_t)ch->mmap_len;
     r->peak_bytes_used = 0u;
     r->slow_path_count = 0u;
     r->chunk_count = 1u;
     r->cfg_flags = flags;
     r->region_mlocked = false;
+    ra_sync_cur_end(r);
     return r;
 }
 
@@ -324,6 +355,8 @@ void ra_warmup(ra_region_t* r) {
     if (r == NULL) {
         return;
     }
+    /* Sync active chunk usage so pre-faulting preserves live bytes. */
+    r->cur->used = (size_t)(r->cur_ptr - r->cur->data);
     ra_warmup_list(r->head, r->page_size, r->cfg_flags);
     ra_warmup_list(r->spares, r->page_size, r->cfg_flags);
     if ((r->cfg_flags & RA_CFG_MLOCK) != 0u && !r->region_mlocked) {
@@ -344,25 +377,16 @@ void* ra_alloc(ra_region_t* r, size_t size, size_t align) {
         return ra_zero_sentinel;
     }
 
-    ra_chunk_t* c = r->cur;
-    uintptr_t cur_addr = (uintptr_t)c->data + (uintptr_t)c->used;
-    size_t mis = (size_t)(cur_addr & (align - 1u));
-    size_t pad = mis ? (align - mis) : 0u;
-    size_t rem = c->cap - c->used;
+    unsigned char* cur = r->cur_ptr;
+    unsigned char* end = r->cur_end;
+    size_t mask = align - 1u;
+    size_t pad = ((size_t)0 - (size_t)(uintptr_t)cur) & mask;
+    size_t rem = (size_t)(end - cur);
 
-    if (pad <= rem && size <= rem - pad) {
-        size_t need = pad + size;
-        if (r->max_cap != 0u &&
-            (r->bytes_used > r->max_cap || (uint64_t)need > r->max_cap - r->bytes_used)) {
-            return NULL;
-        }
-        unsigned char* p = c->data + c->used + pad;
-        c->used += need;
+    if (__builtin_expect(pad <= rem && size <= rem - pad, 1)) {
+        unsigned char* p = cur + pad;
+        r->cur_ptr = p + size;
         r->bytes_requested += (uint64_t)size;
-        r->bytes_used += (uint64_t)need;
-        if (r->bytes_used > r->peak_bytes_used) {
-            r->peak_bytes_used = r->bytes_used;
-        }
         return p;
     }
 
@@ -386,11 +410,12 @@ ra_marker_t ra_mark(ra_region_t* r) {
     if (r == NULL) {
         return m;
     }
+    size_t off = (size_t)(r->cur_ptr - r->cur->data);
     ra_marker_payload_t p;
     p.chunk = r->cur;
-    p.offset = r->cur->used;
+    p.offset = off;
     p.bytes_requested = r->bytes_requested;
-    p.bytes_used = r->bytes_used;
+    p.bytes_used = r->cur_base + (uint64_t)off;
     memcpy(&m, &p, sizeof(p));
     return m;
 }
@@ -404,6 +429,10 @@ void ra_rewind(ra_region_t* r, ra_marker_t m) {
     if (p.chunk == NULL) {
         return;
     }
+    uint64_t cur_used = r->cur_base + (uint64_t)(r->cur_ptr - r->cur->data);
+    if (cur_used > r->peak_bytes_used) {
+        r->peak_bytes_used = cur_used;
+    }
     ra_chunk_t* target = p.chunk;
     if (target->next != NULL) {
         ra_spares_push_chain(r, target->next);
@@ -411,13 +440,19 @@ void ra_rewind(ra_region_t* r, ra_marker_t m) {
     }
     target->used = p.offset;
     r->cur = target;
+    r->cur_ptr = target->data + p.offset;
+    r->cur_base = p.bytes_used - (uint64_t)p.offset;
     r->bytes_requested = p.bytes_requested;
-    r->bytes_used = p.bytes_used;
+    ra_sync_cur_end(r);
 }
 
 void ra_reset(ra_region_t* r) {
     if (r == NULL) {
         return;
+    }
+    uint64_t cur_used = r->cur_base + (uint64_t)(r->cur_ptr - r->cur->data);
+    if (cur_used > r->peak_bytes_used) {
+        r->peak_bytes_used = cur_used;
     }
     if (r->head->next != NULL) {
         ra_spares_push_chain(r, r->head->next);
@@ -425,9 +460,11 @@ void ra_reset(ra_region_t* r) {
     }
     r->head->used = 0u;
     r->cur = r->head;
+    r->cur_ptr = r->head->data;
+    r->cur_base = 0u;
     r->next_chunk_cap = r->init_cap;
     r->bytes_requested = 0u;
-    r->bytes_used = 0u;
+    ra_sync_cur_end(r);
 }
 
 void ra_epoch_advance(ra_region_t* r) { (void)r; }
@@ -440,10 +477,12 @@ void ra_get_stats(const ra_region_t* r, ra_stats_t* out) {
     if (r == NULL) {
         return;
     }
+    uint64_t used = r->cur_base + (uint64_t)(r->cur_ptr - r->cur->data);
+    uint64_t peak = (used > r->peak_bytes_used) ? used : r->peak_bytes_used;
     out->bytes_requested = r->bytes_requested;
-    out->bytes_used      = r->bytes_used;
+    out->bytes_used      = used;
     out->bytes_reserved  = r->bytes_reserved;
-    out->peak_bytes_used = r->peak_bytes_used;
+    out->peak_bytes_used = peak;
     out->slow_path_count = r->slow_path_count;
     out->chunk_count     = r->chunk_count;
 }
