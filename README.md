@@ -26,8 +26,8 @@ cmake -S . -B build-rel -DCMAKE_BUILD_TYPE=Release \
 cmake --build build-rel
 ctest --test-dir build-rel --output-on-failure
 
-# Conformance suite (course kit at ~/arenix-drive)
-bash ~/arenix-drive/ci/run_conformance.sh "$PWD"
+# Conformance suite (bundled in arenix/conformance/)
+bash arenix/conformance/run_conformance.sh .
 
 # Benchmarks, ablation, and plots
 bash bench/run_all_b1_b7.sh
