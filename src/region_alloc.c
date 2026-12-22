@@ -9,11 +9,13 @@
 #include <unistd.h>
 
 typedef struct ra_chunk {
-    unsigned char*   data;      /* starts at raw + page_size (page-aligned) */
-    size_t           mmap_len;  /* exact length passed to mmap/munmap */
-    size_t           cap;       /* usable bytes in data */
-    size_t           used;      /* bytes consumed in data */
+    unsigned char*   data;       /* starts at raw + page_size (page-aligned) */
+    size_t           mmap_len;   /* exact length passed to mmap/munmap */
+    size_t           cap;        /* usable bytes in data */
+    size_t           used;       /* bytes consumed in data */
     struct ra_chunk* next;
+    bool             prefaulted;
+    bool             mlocked;
 } ra_chunk_t;
 
 struct ra_region {
@@ -24,13 +26,15 @@ struct ra_region {
     size_t      page_size;
     size_t      init_cap;
     size_t      next_chunk_cap;
-    uint64_t    max_cap;        /* 0 = unbounded */
+    uint64_t    max_cap;         /* 0 = unbounded */
     uint64_t    bytes_requested;
     uint64_t    bytes_used;
     uint64_t    bytes_reserved;
     uint64_t    peak_bytes_used;
     uint64_t    slow_path_count;
     uint64_t    chunk_count;
+    uint32_t    cfg_flags;
+    bool        region_mlocked;
 };
 
 typedef struct ra_marker_payload {
@@ -90,6 +94,8 @@ static ra_chunk_t* ra_chunk_map(size_t usable_cap, size_t page_size) {
     c->cap = aligned_cap;
     c->used = 0u;
     c->next = NULL;
+    c->prefaulted = false;
+    c->mlocked = false;
     return c;
 }
 
@@ -98,6 +104,47 @@ static void ra_chunk_unmap_list(ra_chunk_t* c) {
         ra_chunk_t* next = c->next;
         (void)munmap(c, c->mmap_len);
         c = next;
+    }
+}
+
+static void ra_prefault_chunk(ra_chunk_t* c, size_t page_size) {
+    if (c->prefaulted) {
+        return;
+    }
+    /* Preserve live bytes in [0, c->used); write-touch only unallocated bytes
+       starting at c->used (also faults the tail of a partially used page writable). */
+    size_t off = c->used;
+    if (off < c->cap) {
+        volatile unsigned char* data = c->data;
+        data[off] = 0u;
+        size_t rem_to_page = page_size - (off & (page_size - 1u));
+        if (rem_to_page <= c->cap - off) {
+            off += rem_to_page;
+            while (off < c->cap) {
+                data[off] = 0u;
+                if (page_size >= c->cap - off) {
+                    break;
+                }
+                off += page_size;
+            }
+        }
+    }
+    c->prefaulted = true;
+}
+
+static void ra_warmup_list(ra_chunk_t* c, size_t page_size, uint32_t cfg_flags) {
+    bool do_prefault = (cfg_flags & RA_CFG_PREFAULT) != 0u;
+    bool do_mlock = (cfg_flags & RA_CFG_MLOCK) != 0u;
+    while (c != NULL) {
+        if (do_prefault) {
+            ra_prefault_chunk(c, page_size);
+        }
+        if (do_mlock && !c->mlocked) {
+            if (mlock(c, c->mmap_len) == 0) {
+                c->mlocked = true;
+            }
+        }
+        c = c->next;
     }
 }
 
@@ -198,14 +245,16 @@ static __attribute__((noinline)) void* ra_alloc_slow(ra_region_t* r,
 
 const char* ra_name(void) { return "arenix_24115147"; }
 uint32_t ra_api_version(void) { return RA_API_VERSION; }
-uint32_t ra_capabilities(void) { return 0u; }
+uint32_t ra_capabilities(void) { return RA_CAP_PREFAULT; }
 
 ra_region_t* ra_create(const ra_config_t* cfg) {
     uint64_t req_cap = 0u;
     uint64_t max_cap = 0u;
+    uint32_t flags = 0u;
     if (cfg != NULL) {
         req_cap = cfg->capacity;
         max_cap = cfg->max_capacity;
+        flags = cfg->flags;
     }
 
     if (max_cap != 0u && max_cap < req_cap) {
@@ -256,6 +305,8 @@ ra_region_t* ra_create(const ra_config_t* cfg) {
     r->peak_bytes_used = 0u;
     r->slow_path_count = 0u;
     r->chunk_count = 1u;
+    r->cfg_flags = flags;
+    r->region_mlocked = false;
     return r;
 }
 
@@ -269,7 +320,18 @@ void ra_destroy(ra_region_t* r) {
     (void)munmap(r, len);
 }
 
-void ra_warmup(ra_region_t* r) { (void)r; }
+void ra_warmup(ra_region_t* r) {
+    if (r == NULL) {
+        return;
+    }
+    ra_warmup_list(r->head, r->page_size, r->cfg_flags);
+    ra_warmup_list(r->spares, r->page_size, r->cfg_flags);
+    if ((r->cfg_flags & RA_CFG_MLOCK) != 0u && !r->region_mlocked) {
+        if (mlock(r, r->region_mmap_len) == 0) {
+            r->region_mlocked = true;
+        }
+    }
+}
 
 void* ra_alloc(ra_region_t* r, size_t size, size_t align) {
     if (align == 0u) {
