@@ -9,10 +9,10 @@
 #include <unistd.h>
 
 typedef struct ra_chunk {
-    unsigned char*   data;      /*starts at raw+page_size(page-aligned)*/
-    size_t           mmap_len;  /*exact length passed*/
-    size_t           cap;       /*usable bytes*/
-    size_t           used;      /*bytes consumed*/
+    unsigned char*   data;      /* starts at raw + page_size (page-aligned) */
+    size_t           mmap_len;  /* exact length passed to mmap/munmap */
+    size_t           cap;       /* usable bytes in data */
+    size_t           used;      /* bytes consumed in data */
     struct ra_chunk* next;
 } ra_chunk_t;
 
@@ -23,7 +23,7 @@ struct ra_region {
     size_t      region_mmap_len;
     size_t      page_size;
     size_t      init_cap;
-    uint64_t    max_cap;        /* 0=unbounded */
+    uint64_t    max_cap;        /* 0 = unbounded */
     uint64_t    bytes_requested;
     uint64_t    bytes_used;
     uint64_t    bytes_reserved;
@@ -34,6 +34,9 @@ struct ra_region {
 
 _Static_assert(sizeof(ra_chunk_t) <= 4096u, "ra_chunk_t must fit in one page");
 _Static_assert(sizeof(struct ra_region) <= 4096u, "ra_region must fit in one page");
+
+/* Valid, 4096-byte-aligned pointer for size == 0 requests (never dereferenced). */
+static _Alignas(RA_MAX_ALIGN) unsigned char ra_zero_sentinel[1];
 
 static size_t ra_page_size(void) {
     long ps = sysconf(_SC_PAGESIZE);
@@ -163,13 +166,47 @@ void ra_destroy(ra_region_t* r) {
 void ra_warmup(ra_region_t* r) { (void)r; }
 
 void* ra_alloc(ra_region_t* r, size_t size, size_t align) {
-    (void)r; (void)size; (void)align;
+    if (align == 0u) {
+        align = 1u;
+    }
+    if (align > RA_MAX_ALIGN || (align & (align - 1u)) != 0u) {
+        return NULL;
+    }
+    if (size == 0u) {
+        return ra_zero_sentinel;
+    }
+
+    ra_chunk_t* c = r->cur;
+    uintptr_t cur_addr = (uintptr_t)c->data + (uintptr_t)c->used;
+    size_t mis = (size_t)(cur_addr & (align - 1u));
+    size_t pad = mis ? (align - mis) : 0u;
+    size_t rem = c->cap - c->used;
+
+    if (pad <= rem && size <= rem - pad) {
+        size_t need = pad + size;
+        if (r->max_cap != 0u &&
+            (r->bytes_used > r->max_cap || (uint64_t)need > r->max_cap - r->bytes_used)) {
+            return NULL;
+        }
+        unsigned char* p = c->data + c->used + pad;
+        c->used += need;
+        r->bytes_requested += (uint64_t)size;
+        r->bytes_used += (uint64_t)need;
+        if (r->bytes_used > r->peak_bytes_used) {
+            r->peak_bytes_used = r->bytes_used;
+        }
+        return p;
+    }
+
+    /* Slice 3 will add ra_alloc_slow(r, size, align) here. */
     return NULL;
 }
 
 void* ra_alloc_ex(ra_region_t* r, const ra_request_t* req) {
-    (void)r; (void)req;
-    return NULL;
+    if (req == NULL) {
+        return NULL;
+    }
+    return ra_alloc(r, (size_t)req->size, (size_t)req->align);
 }
 
 void ra_free(ra_region_t* r, void* p, size_t size) {
