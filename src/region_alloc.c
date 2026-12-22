@@ -23,6 +23,7 @@ struct ra_region {
     size_t      region_mmap_len;
     size_t      page_size;
     size_t      init_cap;
+    size_t      next_chunk_cap;
     uint64_t    max_cap;        /* 0 = unbounded */
     uint64_t    bytes_requested;
     uint64_t    bytes_used;
@@ -91,6 +92,91 @@ static void ra_chunk_unmap_list(ra_chunk_t* c) {
     }
 }
 
+static ra_chunk_t* ra_spares_pop_fit(ra_region_t* r, size_t min_cap) {
+    ra_chunk_t** best_link = NULL;
+    ra_chunk_t*  best = NULL;
+    for (ra_chunk_t** link = &r->spares; *link != NULL; link = &(*link)->next) {
+        ra_chunk_t* c = *link;
+        if (c->cap >= min_cap && (best == NULL || c->cap < best->cap)) {
+            best = c;
+            best_link = link;
+            if (c->cap == min_cap) {
+                break;
+            }
+        }
+    }
+    if (best != NULL) {
+        *best_link = best->next;
+        best->next = NULL;
+        best->used = 0u;
+    }
+    return best;
+}
+
+static __attribute__((noinline)) void* ra_alloc_slow(ra_region_t* r,
+                                                     size_t size,
+                                                     size_t align) {
+    (void)align; /* chunk data starts page-aligned (>= RA_MAX_ALIGN) */
+    ra_chunk_t* old = r->cur;
+    size_t tail = old->cap - old->used;
+
+    if (r->bytes_used > UINT64_MAX - (uint64_t)tail ||
+        (uint64_t)size > UINT64_MAX - r->bytes_used - (uint64_t)tail) {
+        return NULL;
+    }
+    if (r->max_cap != 0u) {
+        if (r->bytes_used > r->max_cap) {
+            return NULL;
+        }
+        uint64_t budget = r->max_cap - r->bytes_used;
+        if ((uint64_t)tail > budget || (uint64_t)size > budget - (uint64_t)tail) {
+            return NULL;
+        }
+    }
+
+    ra_chunk_t* ch = ra_spares_pop_fit(r, size);
+    if (ch == NULL) {
+        const size_t max_growth_cap = 4u * 1024u * 1024u;
+        size_t new_cap = r->next_chunk_cap;
+        if (r->max_cap != 0u) {
+            uint64_t avail = r->max_cap - r->bytes_used - (uint64_t)tail;
+            if ((uint64_t)new_cap > avail) {
+                new_cap = (size_t)avail;
+            }
+        }
+        if (new_cap < size) {
+            new_cap = size;
+        }
+
+        ch = ra_chunk_map(new_cap, r->page_size);
+        if (ch == NULL) {
+            return NULL;
+        }
+        r->bytes_reserved += (uint64_t)ch->mmap_len;
+        r->chunk_count += 1u;
+
+        if (r->next_chunk_cap < max_growth_cap) {
+            size_t doubled = (r->next_chunk_cap > SIZE_MAX / 2u)
+                                 ? max_growth_cap
+                                 : r->next_chunk_cap * 2u;
+            r->next_chunk_cap = (doubled > max_growth_cap) ? max_growth_cap : doubled;
+        }
+    }
+
+    old->used = old->cap;
+    old->next = ch;
+    r->cur = ch;
+    ch->used = size;
+
+    r->bytes_requested += (uint64_t)size;
+    r->bytes_used += (uint64_t)tail + (uint64_t)size;
+    if (r->bytes_used > r->peak_bytes_used) {
+        r->peak_bytes_used = r->bytes_used;
+    }
+    r->slow_path_count += 1u;
+    return ch->data;
+}
+
 const char* ra_name(void) { return "arenix_24115147"; }
 uint32_t ra_api_version(void) { return RA_API_VERSION; }
 uint32_t ra_capabilities(void) { return 0u; }
@@ -143,6 +229,7 @@ ra_region_t* ra_create(const ra_config_t* cfg) {
     r->region_mmap_len = region_mmap_len;
     r->page_size = page_size;
     r->init_cap = ch->cap;
+    r->next_chunk_cap = ch->cap;
     r->max_cap = max_cap;
     r->bytes_requested = 0u;
     r->bytes_used = 0u;
@@ -198,8 +285,7 @@ void* ra_alloc(ra_region_t* r, size_t size, size_t align) {
         return p;
     }
 
-    /* Slice 3 will add ra_alloc_slow(r, size, align) here. */
-    return NULL;
+    return ra_alloc_slow(r, size, align);
 }
 
 void* ra_alloc_ex(ra_region_t* r, const ra_request_t* req) {
