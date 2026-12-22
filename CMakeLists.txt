@@ -14,4 +14,4 @@ add_library(region_alloc STATIC
   src/region_alloc.c
 )
 
-target_include_directories(region_alloc PUBLIC "${RA_INCLUDE_DIR}")
+target_include_directories(region_alloc PRIVATE "${RA_INCLUDE_DIR}")
