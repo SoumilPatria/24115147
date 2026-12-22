@@ -33,8 +33,17 @@ struct ra_region {
     uint64_t    chunk_count;
 };
 
+typedef struct ra_marker_payload {
+    ra_chunk_t* chunk;
+    size_t      offset;
+    uint64_t    bytes_requested;
+    uint64_t    bytes_used;
+} ra_marker_payload_t;
+
 _Static_assert(sizeof(ra_chunk_t) <= 4096u, "ra_chunk_t must fit in one page");
 _Static_assert(sizeof(struct ra_region) <= 4096u, "ra_region must fit in one page");
+_Static_assert(sizeof(ra_marker_payload_t) <= sizeof(ra_marker_t),
+               "ra_marker_payload_t must fit in ra_marker_t");
 
 /* Valid, 4096-byte-aligned pointer for size == 0 requests (never dereferenced). */
 static _Alignas(RA_MAX_ALIGN) unsigned char ra_zero_sentinel[1];
@@ -88,6 +97,16 @@ static void ra_chunk_unmap_list(ra_chunk_t* c) {
     while (c != NULL) {
         ra_chunk_t* next = c->next;
         (void)munmap(c, c->mmap_len);
+        c = next;
+    }
+}
+
+static void ra_spares_push_chain(ra_region_t* r, ra_chunk_t* c) {
+    while (c != NULL) {
+        ra_chunk_t* next = c->next;
+        c->used = 0u;
+        c->next = r->spares;
+        r->spares = c;
         c = next;
     }
 }
@@ -300,14 +319,55 @@ void ra_free(ra_region_t* r, void* p, size_t size) {
 }
 
 ra_marker_t ra_mark(ra_region_t* r) {
-    (void)r;
     ra_marker_t m;
     memset(&m, 0, sizeof(m));
+    if (r == NULL) {
+        return m;
+    }
+    ra_marker_payload_t p;
+    p.chunk = r->cur;
+    p.offset = r->cur->used;
+    p.bytes_requested = r->bytes_requested;
+    p.bytes_used = r->bytes_used;
+    memcpy(&m, &p, sizeof(p));
     return m;
 }
 
-void ra_rewind(ra_region_t* r, ra_marker_t m) { (void)r; (void)m; }
-void ra_reset(ra_region_t* r) { (void)r; }
+void ra_rewind(ra_region_t* r, ra_marker_t m) {
+    if (r == NULL) {
+        return;
+    }
+    ra_marker_payload_t p;
+    memcpy(&p, &m, sizeof(p));
+    if (p.chunk == NULL) {
+        return;
+    }
+    ra_chunk_t* target = p.chunk;
+    if (target->next != NULL) {
+        ra_spares_push_chain(r, target->next);
+        target->next = NULL;
+    }
+    target->used = p.offset;
+    r->cur = target;
+    r->bytes_requested = p.bytes_requested;
+    r->bytes_used = p.bytes_used;
+}
+
+void ra_reset(ra_region_t* r) {
+    if (r == NULL) {
+        return;
+    }
+    if (r->head->next != NULL) {
+        ra_spares_push_chain(r, r->head->next);
+        r->head->next = NULL;
+    }
+    r->head->used = 0u;
+    r->cur = r->head;
+    r->next_chunk_cap = r->init_cap;
+    r->bytes_requested = 0u;
+    r->bytes_used = 0u;
+}
+
 void ra_epoch_advance(ra_region_t* r) { (void)r; }
 
 void ra_get_stats(const ra_region_t* r, ra_stats_t* out) {
