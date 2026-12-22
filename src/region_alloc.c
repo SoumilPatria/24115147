@@ -8,14 +8,19 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#define RA_HUGE_PAGE_SIZE ((size_t)2u * 1024u * 1024u)
+
 typedef struct ra_chunk {
     unsigned char*   data;       /* starts at raw + page_size (page-aligned) */
-    size_t           mmap_len;   /* exact length passed to mmap/munmap */
+    size_t           mmap_len;
+    size_t           header_mmap_len;
     size_t           cap;        /* usable bytes in data */
-    size_t           used;       /* bytes consumed in data (synced off hot path) */
+    size_t           used;
+    size_t           touch_step;
     struct ra_chunk* next;
     bool             prefaulted;
     bool             mlocked;
+    bool             header_mlocked;
 } ra_chunk_t;
 
 struct ra_region {
@@ -93,76 +98,150 @@ static void ra_sync_cur_end(ra_region_t* r) {
     r->cur_end = c->data + cap;
 }
 
-static ra_chunk_t* ra_chunk_map(size_t usable_cap, size_t page_size) {
-    if (usable_cap == 0u) {
-        usable_cap = page_size;
+static void* ra_mmap_thp_aligned(size_t hp_cap) {
+    void* data = NULL;
+    void* thp = mmap(NULL, hp_cap, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (thp != MAP_FAILED &&
+        (((uintptr_t)thp & (uintptr_t)(RA_HUGE_PAGE_SIZE - 1u)) == 0u)) {
+        data = thp;
+    } else {
+        if (thp != MAP_FAILED) (void)munmap(thp, hp_cap);
+        if (hp_cap <= SIZE_MAX - RA_HUGE_PAGE_SIZE) {
+            size_t extra = hp_cap + RA_HUGE_PAGE_SIZE;
+            void* raw = mmap(NULL, extra, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (raw != MAP_FAILED) {
+                unsigned char* base = (unsigned char*)raw;
+                uintptr_t mask = (uintptr_t)(RA_HUGE_PAGE_SIZE - 1u);
+                size_t mis = (size_t)((uintptr_t)base & mask);
+                size_t lead = mis ? (RA_HUGE_PAGE_SIZE - mis) : 0u;
+                size_t trail = extra - lead - hp_cap;
+                unsigned char* aligned_ptr = base + lead;
+                if (lead != 0u) (void)munmap(base, lead);
+                if (trail != 0u) (void)munmap(aligned_ptr + hp_cap, trail);
+                data = aligned_ptr;
+            }
+        }
     }
+#ifdef MADV_HUGEPAGE
+    if (data != NULL) (void)madvise(data, hp_cap, MADV_HUGEPAGE);
+#endif
+    return data;
+}
+
+static ra_chunk_t* ra_chunk_map(size_t usable_cap, size_t page_size,
+                                uint32_t cfg_flags, bool allow_grow_over_cap) {
+    if (usable_cap == 0u) usable_cap = page_size;
     size_t aligned_cap = 0u;
-    if (!ra_round_up_checked(usable_cap, page_size, &aligned_cap)) {
-        return NULL;
+    if (!ra_round_up_checked(usable_cap, page_size, &aligned_cap)) return NULL;
+
+    bool try_huge = ((cfg_flags & RA_CFG_HUGEPAGES) != 0u) &&
+                    (aligned_cap >= RA_HUGE_PAGE_SIZE) &&
+                    (page_size <= RA_HUGE_PAGE_SIZE);
+    if (try_huge) {
+        size_t hp_cap = 0u;
+        if (ra_round_up_checked(aligned_cap, RA_HUGE_PAGE_SIZE, &hp_cap)) {
+            void* hdr_raw = mmap(NULL, page_size, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (hdr_raw != MAP_FAILED) {
+                void* data = NULL;
+                size_t touch_step = page_size;
+#ifdef MAP_HUGETLB
+                int ht_flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB;
+#ifdef MAP_HUGE_2MB
+                ht_flags |= (int)MAP_HUGE_2MB;
+#endif
+                void* ht = mmap(NULL, hp_cap, PROT_READ | PROT_WRITE, ht_flags, -1, 0);
+                if (ht != MAP_FAILED) { data = ht; touch_step = RA_HUGE_PAGE_SIZE; }
+#endif
+                if (data == NULL) data = ra_mmap_thp_aligned(hp_cap);
+                if (data != NULL) {
+                    ra_chunk_t* c = (ra_chunk_t*)hdr_raw;
+                    c->data = (unsigned char*)data;
+                    c->mmap_len = hp_cap;
+                    c->header_mmap_len = page_size;
+                    c->cap = allow_grow_over_cap ? hp_cap : aligned_cap;
+                    c->used = 0u;
+                    c->touch_step = touch_step;
+                    c->next = NULL;
+                    c->prefaulted = false;
+                    c->mlocked = false;
+                    c->header_mlocked = false;
+                    return c;
+                }
+                (void)munmap(hdr_raw, page_size);
+            }
+        }
     }
-    if (aligned_cap > SIZE_MAX - page_size) {
-        return NULL;
-    }
+
+    if (aligned_cap > SIZE_MAX - page_size) return NULL;
     size_t mmap_len = page_size + aligned_cap;
     void* raw = mmap(NULL, mmap_len, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (raw == MAP_FAILED) {
-        return NULL;
-    }
+    if (raw == MAP_FAILED) return NULL;
     ra_chunk_t* c = (ra_chunk_t*)raw;
     c->data = (unsigned char*)raw + page_size;
     c->mmap_len = mmap_len;
+    c->header_mmap_len = 0u;
     c->cap = aligned_cap;
     c->used = 0u;
+    c->touch_step = page_size;
     c->next = NULL;
     c->prefaulted = false;
     c->mlocked = false;
+    c->header_mlocked = false;
     return c;
 }
 
 static void ra_chunk_unmap_list(ra_chunk_t* c) {
     while (c != NULL) {
         ra_chunk_t* next = c->next;
-        (void)munmap(c, c->mmap_len);
+        size_t hdr_len = c->header_mmap_len;
+        if (hdr_len != 0u) {
+            void* data = c->data;
+            size_t data_len = c->mmap_len;
+            (void)munmap(data, data_len);
+            (void)munmap(c, hdr_len);
+        } else {
+            (void)munmap(c, c->mmap_len);
+        }
         c = next;
     }
 }
 
-static void ra_prefault_chunk(ra_chunk_t* c, size_t page_size) {
-    if (c->prefaulted) {
-        return;
-    }
-    /* Preserve live bytes in [0, c->used); write-touch only unallocated bytes
-       starting at c->used (also faults the tail of a partially used page writable). */
+static void ra_prefault_chunk(ra_chunk_t* c) {
+    if (c->prefaulted) return;
+    size_t step = c->touch_step;
     size_t off = c->used;
     if (off < c->cap) {
         volatile unsigned char* data = c->data;
         data[off] = 0u;
-        size_t rem_to_page = page_size - (off & (page_size - 1u));
-        if (rem_to_page <= c->cap - off) {
-            off += rem_to_page;
+        size_t rem_to_step = step - (off & (step - 1u));
+        if (rem_to_step <= c->cap - off) {
+            off += rem_to_step;
             while (off < c->cap) {
                 data[off] = 0u;
-                if (page_size >= c->cap - off) {
-                    break;
-                }
-                off += page_size;
+                if (step >= c->cap - off) break;
+                off += step;
             }
         }
     }
     c->prefaulted = true;
 }
 
-static void ra_warmup_list(ra_chunk_t* c, size_t page_size, uint32_t cfg_flags) {
+static void ra_warmup_list(ra_chunk_t* c, uint32_t cfg_flags) {
     bool do_prefault = (cfg_flags & RA_CFG_PREFAULT) != 0u;
     bool do_mlock = (cfg_flags & RA_CFG_MLOCK) != 0u;
     while (c != NULL) {
-        if (do_prefault) {
-            ra_prefault_chunk(c, page_size);
-        }
-        if (do_mlock && !c->mlocked) {
-            if (mlock(c, c->mmap_len) == 0) {
+        if (do_prefault) ra_prefault_chunk(c);
+        if (do_mlock) {
+            if (c->header_mmap_len != 0u) {
+                if (!c->header_mlocked && mlock(c, c->header_mmap_len) == 0)
+                    c->header_mlocked = true;
+                if (!c->mlocked && mlock(c->data, c->mmap_len) == 0)
+                    c->mlocked = true;
+            } else if (!c->mlocked && mlock(c, c->mmap_len) == 0) {
                 c->mlocked = true;
             }
         }
@@ -238,11 +317,11 @@ static __attribute__((noinline)) void* ra_alloc_slow(ra_region_t* r,
             new_cap = size;
         }
 
-        ch = ra_chunk_map(new_cap, r->page_size);
+        ch = ra_chunk_map(new_cap, r->page_size, r->cfg_flags, r->max_cap == 0u);
         if (ch == NULL) {
             return NULL;
         }
-        r->bytes_reserved += (uint64_t)ch->mmap_len;
+        r->bytes_reserved += (uint64_t)ch->header_mmap_len + (uint64_t)ch->mmap_len;
         r->chunk_count += 1u;
 
         if (r->next_chunk_cap < max_growth_cap) {
@@ -274,7 +353,7 @@ static __attribute__((noinline)) void* ra_alloc_slow(ra_region_t* r,
 
 const char* ra_name(void) { return "arenix_24115147"; }
 uint32_t ra_api_version(void) { return RA_API_VERSION; }
-uint32_t ra_capabilities(void) { return RA_CAP_PREFAULT; }
+uint32_t ra_capabilities(void) { return RA_CAP_PREFAULT | RA_CAP_HUGEPAGES; }
 
 ra_region_t* ra_create(const ra_config_t* cfg) {
     uint64_t req_cap = 0u;
@@ -313,7 +392,7 @@ ra_region_t* ra_create(const ra_config_t* cfg) {
         return NULL;
     }
 
-    ra_chunk_t* ch = ra_chunk_map(init_cap, page_size);
+    ra_chunk_t* ch = ra_chunk_map(init_cap, page_size, flags, max_cap == 0u);
     if (ch == NULL) {
         (void)munmap(r_raw, region_mmap_len);
         return NULL;
@@ -331,7 +410,7 @@ ra_region_t* ra_create(const ra_config_t* cfg) {
     r->init_cap = ch->cap;
     r->next_chunk_cap = ch->cap;
     r->max_cap = max_cap;
-    r->bytes_reserved = (uint64_t)region_mmap_len + (uint64_t)ch->mmap_len;
+    r->bytes_reserved = (uint64_t)region_mmap_len + (uint64_t)ch->header_mmap_len + (uint64_t)ch->mmap_len;
     r->peak_bytes_used = 0u;
     r->slow_path_count = 0u;
     r->chunk_count = 1u;
@@ -357,8 +436,8 @@ void ra_warmup(ra_region_t* r) {
     }
     /* Sync active chunk usage so pre-faulting preserves live bytes. */
     r->cur->used = (size_t)(r->cur_ptr - r->cur->data);
-    ra_warmup_list(r->head, r->page_size, r->cfg_flags);
-    ra_warmup_list(r->spares, r->page_size, r->cfg_flags);
+    ra_warmup_list(r->head, r->cfg_flags);
+    ra_warmup_list(r->spares, r->cfg_flags);
     if ((r->cfg_flags & RA_CFG_MLOCK) != 0u && !r->region_mlocked) {
         if (mlock(r, r->region_mmap_len) == 0) {
             r->region_mlocked = true;
